@@ -1,0 +1,342 @@
+"""Inspect Hugging Face model calls and the assets disclosed in their cards."""
+import ast
+from collections import Counter, deque
+from http.client import HTTPException
+import json
+import re
+from urllib.error import HTTPError
+from urllib.parse import quote
+from urllib.request import urlopen
+
+from .evidence import supplied_license
+from .license_rules import compare_licenses
+
+
+HUB = 'https://huggingface.co'
+LIBRARIES = {'transformers', 'diffusers', 'peft'}
+MAX_DEPTH = 8
+MAX_ASSETS = 64
+REPO_ID = re.compile(r'[\w.-]+(?:/[\w.-]+)?', re.ASCII)
+
+
+def imports(node):
+    if isinstance(node, ast.Import):
+        for alias in node.names:
+            head = alias.name.split('.')[0]
+            yield alias.asname or head, alias.name if alias.asname else head
+    elif isinstance(node, ast.ImportFrom):
+        for alias in node.names:
+            module = node.module if not node.level else None
+            yield alias.asname or alias.name, f'{module}.{alias.name}' if module else ''
+
+
+def model_bindings(tree, external):
+    """Use unambiguous module imports and abstain on possible rebinding."""
+    libraries = LIBRARIES.intersection(external)
+    nodes = list(ast.walk(tree))
+    bound = Counter(name for node in nodes for name, _ in imports(node))
+    if bound['*']:
+        return {}
+    for node in nodes:
+        if isinstance(node, ast.Name) and isinstance(node.ctx, (ast.Store, ast.Del)):
+            bound[node.id] += 1
+        elif isinstance(node, ast.arg):
+            bound[node.arg] += 1
+        elif isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef, ast.ExceptHandler)):
+            bound[node.name] += 1
+        elif type(node).__name__ in {'MatchAs', 'MatchStar', 'MatchMapping',
+                                    'TypeVar', 'ParamSpec', 'TypeVarTuple'}:
+            bound[getattr(node, 'name', None) or getattr(node, 'rest', None)] += 1
+    return {
+        name: (path, node.lineno)
+        for node in tree.body
+        for name, path in imports(node)
+        if bound[name] == 1 and path.split('.')[0] in libraries
+    }
+
+
+def dotted_name(node):
+    if isinstance(node, ast.Name):
+        return [node.id]
+    if isinstance(node, ast.Attribute):
+        base = dotted_name(node.value)
+        if base:
+            return [*base, node.attr]
+    return []
+
+
+def is_model_loader(library, name):
+    if library == 'peft':
+        return name.startswith(('PeftModel', 'AutoPeftModel')) or name == 'PeftMixedModel'
+    if library == 'diffusers':
+        return ('Pipeline' in name or name.endswith('Model')
+                or name in {'AutoencoderKL', 'AutoencoderTiny', 'VQModel'})
+    return (name.startswith(('AutoModel', 'TFAutoModel', 'FlaxAutoModel'))
+            or 'Model' in name and not name.endswith('Output')
+            or re.search(r'For[A-Z]', name) is not None
+            or name.endswith(('LMHead', 'EncoderDecoder')))
+
+
+def repo_id(value):
+    return (isinstance(value, str) and len(value) <= 193 and REPO_ID.fullmatch(value)
+            and all(len(part) <= 96 and part.strip('.-') == part and '..' not in part
+                    and '--' not in part for part in value.split('/'))
+            and not value.endswith('.git'))
+
+
+def model_loads(tree, external, source, root):
+    bindings = model_bindings(tree, external)
+    calls = sorted((node for node in ast.walk(tree) if isinstance(node, ast.Call)),
+                   key=lambda node: (node.lineno, node.col_offset))
+    for node in calls:
+        parts = dotted_name(node.func)
+        if len(parts) < 2 or parts[-1] != 'from_pretrained' or parts[0] not in bindings:
+            continue
+        binding, line = bindings[parts[0]]
+        path = [*binding.split('.'), *parts[1:]]
+        if node.lineno < line or len(path) < 3 or not is_model_loader(path[0], path[-2]):
+            continue
+        loader = '.'.join(path)
+        peft_adapter = path[0] == 'peft' and not path[-2].startswith('AutoPeftModel')
+        position = int(peft_adapter)
+        parameter = 'model_id' if peft_adapter else 'pretrained_model_name_or_path'
+        keywords = {keyword.arg: keyword.value for keyword in node.keywords}
+        argument = keywords.get(parameter)
+        if argument is None and len(node.args) > position:
+            relevant = node.args[:position + 1]
+            if not any(isinstance(item, ast.Starred) for item in relevant):
+                argument = relevant[-1]
+        revision_node = keywords.get('revision')
+        value = argument.value if isinstance(argument, ast.Constant) else None
+        revision = revision_node.value if isinstance(revision_node, ast.Constant) else None
+        load = {
+            'file': str(source), 'line': node.lineno, 'column': node.col_offset + 1,
+            'loader': loader, 'model_id': value if isinstance(value, str) else None,
+            'requested_revision': revision if isinstance(revision, str) else None,
+            'status': 'unresolved',
+        }
+        if not isinstance(value, str):
+            load['reason'] = 'dynamic_model_id'
+        elif not repo_id(value) or any((base / value).exists() for base in {root, source.parent}):
+            load['reason'] = 'local_path_or_invalid_model_id'
+        elif (revision_node is not None and not isinstance(revision_node, ast.Constant)
+              or None in keywords and 'revision' not in keywords
+              or revision is not None and (not isinstance(revision, str)
+                                          or not revision.strip().strip('.'))):
+            load['reason'] = 'unresolved_revision'
+        else:
+            load['status'] = 'resolved'
+        yield load
+
+
+def hub_metadata(kind, identifier, revision):
+    url = f'{HUB}/api/{kind}s/{quote(identifier, safe="/")}'
+    if revision is not None:
+        url += f'/revision/{quote(revision, safe="")}'
+    with urlopen(url, timeout=8) as response:
+        return json.load(response)
+
+
+def strings(value):
+    if isinstance(value, str):
+        return [value]
+    if isinstance(value, list):
+        return [item for item in value if isinstance(item, str)]
+    return []
+
+
+def asset_id(key):
+    kind, identifier, revision = key
+    return f'{kind}:{identifier}@{revision or ""}'
+
+
+def asset_url(kind, identifier, revision):
+    prefix = 'datasets/' if kind == 'dataset' else ''
+    url = f'{HUB}/{prefix}{quote(identifier, safe="/")}'
+    if revision:
+        url += f'/tree/{quote(revision, safe="")}'
+    return url
+
+
+def license_evidence(asset, card, metadata, ask):
+    declared = {label.strip() for label in strings(card.get('license')) if label.strip()}
+    tags = {tag[8:].strip() for tag in strings(metadata.get('tags'))
+            if tag.startswith('license:') and tag[8:].strip()}
+    link = card.get('license_link')
+    link = link.strip() if isinstance(link, str) else ''
+    evidence = []
+    card_labels = {label.casefold() for label in declared}
+    tag_labels = {label for label in tags if label.casefold() not in card_labels}
+    for source, labels in (('hub_card', declared), ('hub_tag', tag_labels)):
+        for label in sorted(labels):
+            record = {'source': source, 'license': label, 'url': asset['source_url']}
+            if label.casefold() == 'other' and link:
+                record['license_link'] = link
+            evidence.append(record)
+    if declared and tags and card_labels != {label.casefold() for label in tags}:
+        asset['issues'].append('license_metadata_disagrees')
+    if len({record['license'].casefold() for record in evidence}) > 1:
+        asset['issues'].append('multiple_license_labels')
+    if any(record['license'].casefold() == 'other' for record in evidence):
+        asset['issues'].append('custom_license_needs_review')
+    if not any(record['license'].casefold() not in {'other', 'unknown', 'noassertion'}
+               or record.get('license_link') for record in evidence):
+        answer = supplied_license(ask, {
+            'kind': asset['kind'], 'id': asset['repo_id'],
+            'revision': asset['requested_revision'], 'source_url': asset['source_url'],
+        })
+        if answer:
+            evidence.append(answer)
+        if not answer or 'license' not in answer:
+            asset['issues'].append('license_missing')
+    return evidence
+
+
+def upstream_assets(card, asset):
+    if asset['kind'] != 'model' or asset['status'] != 'found':
+        return
+    for field, kind in (('base_model', 'model'), ('datasets', 'dataset')):
+        raw = card.get(field)
+        if raw is None:
+            asset['issues'].append(f'{field}_not_disclosed')
+            continue
+        ids = strings(raw)
+        if (not isinstance(raw, (str, list)) or isinstance(raw, list) and len(raw) != len(ids)
+                or any(not repo_id(identifier) for identifier in ids)):
+            asset['issues'].append(f'invalid_{field}_reference')
+        relation = card.get('base_model_relation') if field == 'base_model' else 'trained_on'
+        if not isinstance(relation, str) or not relation.strip():
+            relation = field
+        for identifier in dict.fromkeys(ids):
+            if repo_id(identifier):
+                yield (kind, identifier, None), relation, field
+
+
+def inspect_asset(key, ask, fetch):
+    kind, identifier, revision = key
+    asset = {'id': asset_id(key), 'kind': kind, 'repo_id': identifier,
+             'requested_revision': revision, 'commit': None, 'status': 'found',
+             'issues': []}
+    try:
+        metadata = fetch(kind, identifier, revision)
+        if not isinstance(metadata, dict):
+            raise ValueError('Expected a Hub metadata object')
+    except HTTPError as error:
+        metadata = {}
+        asset['http_status'] = error.code
+        asset['status'] = 'unavailable'
+    except (OSError, HTTPException, ValueError):
+        metadata = {}
+        asset['status'] = 'unavailable'
+    if asset['status'] == 'unavailable':
+        asset['issues'].append('metadata_unavailable')
+    commit = metadata.get('sha')
+    if isinstance(commit, str) and commit:
+        asset['commit'] = commit
+    asset['source_url'] = asset_url(kind, identifier, asset['commit'] or revision)
+    card = metadata.get('cardData')
+    card = card if isinstance(card, dict) else {}
+    asset['licenses'] = license_evidence(asset, card, metadata, ask)
+    return asset, card
+
+
+def add_comparison_finding(findings, index, path, key, comparisons):
+    comparison = comparisons.get(key)
+    if comparison is not None and comparison['status'] != 'compatible':
+        findings.append({
+            'load_index': index, 'asset_id': key[1], 'path': path,
+            'issue': 'liagent_' + comparison['status'], 'compatibility': comparison,
+        })
+
+
+def trace_findings(loads, assets, outgoing, flagged, comparisons):
+    findings = []
+    for index, load in enumerate(loads):
+        root = load.get('asset_id')
+        if root is None:
+            findings.append({'load_index': index, 'path': [], 'issue': load['reason']})
+            continue
+        add_comparison_finding(findings, index, [], ('project', root), comparisons)
+        pending = deque([(root, [])])
+        visited = set()
+        while pending:
+            identifier, path = pending.popleft()
+            if identifier in visited:
+                continue
+            visited.add(identifier)
+            location = {'load_index': index, 'asset_id': identifier, 'path': path}
+            asset = assets[identifier]
+            findings.extend(dict(location, issue=issue) for issue in asset['issues'])
+            findings.extend(
+                dict(location, issue='license_flagged', evidence=record)
+                for record in asset['licenses'] if record.get('license', '').casefold() in flagged
+            )
+            for edge in outgoing.get(identifier, ()):
+                next_path = [*path, edge]
+                if edge['status'] == 'traversal_limit':
+                    findings.append({'load_index': index, 'asset_id': edge['target'],
+                                     'path': next_path, 'issue': 'traversal_limit'})
+                else:
+                    add_comparison_finding(findings, index, next_path,
+                                           (identifier, edge['target']), comparisons)
+                    pending.append((edge['target'], next_path))
+    return findings
+
+
+def inspect_models(loads, flagged, ask, fetch, project_license):
+    queue = deque()
+    for load in loads:
+        if load['status'] == 'resolved':
+            key = ('model', load['model_id'], load['requested_revision'])
+            load['asset_id'] = asset_id(key)
+            queue.append((key, 0))
+    seen, assets, outgoing = set(), {}, {}
+    relationships = []
+    truncated = False
+    while queue:
+        key, depth = queue.popleft()
+        if key in seen:
+            continue
+        seen.add(key)
+        if depth > MAX_DEPTH or len(assets) >= MAX_ASSETS:
+            truncated = True
+            continue
+        asset, card = inspect_asset(key, ask, fetch)
+        assets[asset['id']] = asset
+        for target, relation, field in upstream_assets(card, asset):
+            edge = {'source': asset['id'], 'target': asset_id(target), 'relation': relation,
+                    'field': field, 'source_url': asset['source_url'], 'revision_pinned': False,
+                    'status': 'recorded'}
+            relationships.append(edge)
+            outgoing.setdefault(asset['id'], []).append(edge)
+            queue.append((target, depth + 1))
+
+    for load in loads:
+        if load.get('asset_id') and load['asset_id'] not in assets:
+            load.update(status='unresolved', reason='traversal_limit')
+            del load['asset_id']
+    comparisons = {}
+    for edge in relationships:
+        if edge['target'] not in assets:
+            edge['status'] = 'traversal_limit'
+            continue
+        downstream, upstream = edge['source'], edge['target']
+        comparisons[downstream, upstream] = dict(
+            compare_licenses(assets[downstream]['licenses'], assets[upstream]['licenses']),
+            downstream_asset_id=downstream, upstream_asset_id=upstream,
+            relation=edge['relation'],
+        )
+
+    if project_license:
+        for identifier in dict.fromkeys(load['asset_id'] for load in loads if 'asset_id' in load):
+            comparisons['project', identifier] = dict(
+                compare_licenses([{'license': project_license}], assets[identifier]['licenses']),
+                downstream_asset_id='project', upstream_asset_id=identifier, relation='loads_model',
+            )
+    return {
+        'loads': loads, 'assets': list(assets.values()), 'relationships': relationships,
+        'findings': trace_findings(loads, assets, outgoing, flagged, comparisons),
+        'compatibility': {'method': 'liagent_rq3',
+                          'comparisons': list(comparisons.values())},
+        'truncated': truncated,
+    }
