@@ -1,6 +1,6 @@
 """Inspect Hugging Face model calls and the assets disclosed in their cards."""
 import ast
-from collections import Counter, deque
+from collections import deque
 from http.client import HTTPException
 import json
 import re
@@ -10,59 +10,31 @@ from urllib.request import urlopen
 
 from .evidence import supplied_license
 from .license_rules import compare_licenses
+from .static_values import UNKNOWN, StaticCalls, static_value
 
 
 HUB = 'https://huggingface.co'
-LIBRARIES = {'transformers', 'diffusers', 'peft'}
+# First eight library rows of LiAgent v4.0, data/metadata/List of signatures
+# in huggingface.xlsx. Positions are zero-based and refer to the model, not the task.
+SIGNATURES = {
+    ('spacy', 'load'): (0, 'name'),
+    ('transformers', 'from_pretrained'): (0, 'pretrained_model_name_or_path'),
+    ('transformers', 'pipeline'): (1, 'model'),
+    ('allennlp', 'from_path'): (0, 'archive_path'),
+    ('asteroid', 'from_pretrained'): (0, 'pretrained_model_conf_or_path'),
+    ('espnet2', 'from_pretrained'): (0, 'model_tag'),
+    ('nemo', 'from_pretrained'): (0, 'model_name'),
+    ('paddlenlp', 'from_pretrained'): (0, 'pretrained_model_name_or_path'),
+    ('pyannote', 'from_pretrained'): (0, 'checkpoint'),
+    ('diffusers', 'from_pretrained'): (0, 'pretrained_model_name_or_path'),
+    ('peft', 'from_pretrained'): (1, 'model_id'),
+}
+LIBRARIES = {library for library, _ in SIGNATURES}
 MAX_DEPTH = 8
 MAX_ASSETS = 64
 REPO_ID = re.compile(r'[\w.-]+(?:/[\w.-]+)?', re.ASCII)
-
-
-def imports(node):
-    if isinstance(node, ast.Import):
-        for alias in node.names:
-            head = alias.name.split('.')[0]
-            yield alias.asname or head, alias.name if alias.asname else head
-    elif isinstance(node, ast.ImportFrom):
-        for alias in node.names:
-            module = node.module if not node.level else None
-            yield alias.asname or alias.name, f'{module}.{alias.name}' if module else ''
-
-
-def model_bindings(tree, external):
-    """Use unambiguous module imports and abstain on possible rebinding."""
-    libraries = LIBRARIES.intersection(external)
-    nodes = list(ast.walk(tree))
-    bound = Counter(name for node in nodes for name, _ in imports(node))
-    if bound['*']:
-        return {}
-    for node in nodes:
-        if isinstance(node, ast.Name) and isinstance(node.ctx, (ast.Store, ast.Del)):
-            bound[node.id] += 1
-        elif isinstance(node, ast.arg):
-            bound[node.arg] += 1
-        elif isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef, ast.ExceptHandler)):
-            bound[node.name] += 1
-        elif type(node).__name__ in {'MatchAs', 'MatchStar', 'MatchMapping',
-                                    'TypeVar', 'ParamSpec', 'TypeVarTuple'}:
-            bound[getattr(node, 'name', None) or getattr(node, 'rest', None)] += 1
-    return {
-        name: (path, node.lineno)
-        for node in tree.body
-        for name, path in imports(node)
-        if bound[name] == 1 and path.split('.')[0] in libraries
-    }
-
-
-def dotted_name(node):
-    if isinstance(node, ast.Name):
-        return [node.id]
-    if isinstance(node, ast.Attribute):
-        base = dotted_name(node.value)
-        if base:
-            return [*base, node.attr]
-    return []
+SPACY_PACKAGE = re.compile(r'[a-z]{2,3}_(?:core|dep|ent|sent)_[a-z_]+')
+HUB_ARCHIVE = re.compile(r'https://huggingface\.co/([^/]+/[^/]+)/resolve/([\w.-]+)/.+', re.ASCII)
 
 
 def is_model_loader(library, name):
@@ -84,31 +56,71 @@ def repo_id(value):
             and not value.endswith('.git'))
 
 
+def loader_signature(path):
+    library, method = path[0], path[-1]
+    signature = SIGNATURES.get((library, method))
+    if not signature:
+        return None
+    if library == 'spacy' and len(path) != 2:
+        return None
+    if method == 'pipeline' and path[1:-1] not in ([], ['pipelines']):
+        return None
+    if method == 'from_pretrained' and library in {'transformers', 'diffusers', 'peft'}:
+        if len(path) < 3 or not is_model_loader(library, path[-2]):
+            return None
+        if library == 'peft' and path[-2].startswith('AutoPeftModel'):
+            return 0, 'pretrained_model_name_or_path'
+    if library == 'paddlenlp' and path[-2].endswith(('Config', 'Tokenizer', 'Processor')):
+        return None
+    return signature
+
+
+def argument(node, keywords, env, position, name):
+    if name in keywords:
+        return static_value(keywords[name], env)
+    if position is not None and len(node.args) > position:
+        if any(isinstance(a, ast.Starred) for a in node.args[:position + 1]):
+            return UNKNOWN
+        return static_value(node.args[position], env)
+    return UNKNOWN if None in keywords else None
+
+
+def model_reference(library, value, revision, bases):
+    """Translate known package and archive references without following arbitrary URLs."""
+    if not isinstance(value, str):
+        return value, revision
+    tag = None
+    if library == 'spacy' and repo_id(value) and SPACY_PACKAGE.fullmatch(value):
+        if not any((base / value).exists() for base in bases):
+            value = 'spacy/' + value
+    elif library == 'pyannote' and '@' in value:
+        value, tag = value.split('@', 1)
+    elif library == 'allennlp':
+        archive = HUB_ARCHIVE.fullmatch(value)
+        if archive:
+            value, tag = archive.groups()
+    if tag is not None:
+        revision = tag if revision is None or tag == revision else UNKNOWN
+    return value, revision
+
+
 def model_loads(tree, external, source, root):
-    bindings = model_bindings(tree, external)
-    calls = sorted((node for node in ast.walk(tree) if isinstance(node, ast.Call)),
-                   key=lambda node: (node.lineno, node.col_offset))
-    for node in calls:
-        parts = dotted_name(node.func)
-        if len(parts) < 2 or parts[-1] != 'from_pretrained' or parts[0] not in bindings:
-            continue
-        binding, line = bindings[parts[0]]
-        path = [*binding.split('.'), *parts[1:]]
-        if node.lineno < line or len(path) < 3 or not is_model_loader(path[0], path[-2]):
-            continue
-        loader = '.'.join(path)
-        peft_adapter = path[0] == 'peft' and not path[-2].startswith('AutoPeftModel')
-        position = int(peft_adapter)
-        parameter = 'model_id' if peft_adapter else 'pretrained_model_name_or_path'
+    libraries = LIBRARIES.intersection(external)
+    if not libraries:
+        return
+    loads = []
+    bases = {root, source.parent}
+
+    def collect(node, loader, env):
+        path = loader.split('.')
+        signature = loader_signature(path)
+        if signature is None:
+            return
+        library = path[0]
         keywords = {keyword.arg: keyword.value for keyword in node.keywords}
-        argument = keywords.get(parameter)
-        if argument is None and len(node.args) > position:
-            relevant = node.args[:position + 1]
-            if not any(isinstance(item, ast.Starred) for item in relevant):
-                argument = relevant[-1]
-        revision_node = keywords.get('revision')
-        value = argument.value if isinstance(argument, ast.Constant) else None
-        revision = revision_node.value if isinstance(revision_node, ast.Constant) else None
+        value = argument(node, keywords, env, *signature)
+        revision = argument(node, keywords, env, 1 if library == 'pyannote' else None, 'revision')
+        value, revision = model_reference(library, value, revision, bases)
         load = {
             'file': str(source), 'line': node.lineno, 'column': node.col_offset + 1,
             'loader': loader, 'model_id': value if isinstance(value, str) else None,
@@ -117,16 +129,19 @@ def model_loads(tree, external, source, root):
         }
         if not isinstance(value, str):
             load['reason'] = 'dynamic_model_id'
-        elif not repo_id(value) or any((base / value).exists() for base in {root, source.parent}):
+        elif (not repo_id(value) or any((base / value).exists() for base in bases)
+              or library == 'spacy' and '/' not in value
+              or value.endswith(('.tar.gz', '.ckpt', '.pt', '.nemo', '.safetensors'))):
             load['reason'] = 'local_path_or_invalid_model_id'
-        elif (revision_node is not None and not isinstance(revision_node, ast.Constant)
-              or None in keywords and 'revision' not in keywords
-              or revision is not None and (not isinstance(revision, str)
-                                          or not revision.strip().strip('.'))):
+        elif revision is not None and (not isinstance(revision, str)
+                                       or not revision.strip().strip('.')):
             load['reason'] = 'unresolved_revision'
         else:
             load['status'] = 'resolved'
-        yield load
+        loads.append(load)
+
+    StaticCalls(tree, libraries, collect).visit(tree)
+    yield from sorted(loads, key=lambda load: (load['line'], load['column']))
 
 
 def hub_metadata(kind, identifier, revision):

@@ -2,3 +2,5 @@ data/scancode/
 data/*.sqlite*
 data/*.log
 __pycache__/
+/presentations/
+/experiments/

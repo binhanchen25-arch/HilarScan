@@ -120,6 +120,27 @@ class ModelInspectionTests(unittest.TestCase):
             'dynamic_model_id', 'unresolved_revision', 'local_path_or_invalid_model_id', None,
         ])
 
+    def test_propagated_model_and_revision_reach_hub_before_reassignment(self):
+        fetched = []
+
+        def fetch(kind, identifier, revision):
+            fetched.append((kind, identifier, revision))
+            return {'cardData': {'license': 'apache-2.0'}}
+
+        models = self.inspect(
+            'from transformers import AutoModel as M, pipeline\n'
+            'owner, name = "org", "demo"\n'
+            'model = f"{owner}/{name}"\n'
+            'revision = "release/" + "v2"\n'
+            'model = M.from_pretrained(model, revision=revision)\n'
+            'pipeline("translation", model=model)\n',
+            fetch, project_license='MIT',
+        )['models']
+        self.assertEqual(fetched, [('model', 'org/demo', 'release/v2')])
+        self.assertEqual(models['loads'][0]['asset_id'], 'model:org/demo@release/v2')
+        self.assertEqual(models['loads'][1]['reason'], 'dynamic_model_id')
+        self.assertEqual(models['compatibility']['comparisons'][0]['status'], 'conflict')
+
     def test_liagent_checks_ai_edges_with_upstream_first_rules(self):
         cards = {
             'org/model': {'license': 'apache-2.0', 'base_model': 'org/base',
