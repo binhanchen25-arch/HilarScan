@@ -174,12 +174,18 @@ def build_report(scan):
 
     for load in models.get('loads', []):
         location = {'file': relative_path(load['file'], root), 'line': load['line']}
+        for key in ('inferred_by', 'model_id_candidates', 'revision_candidates'):
+            if key in load:
+                location[key] = load[key]
         if load.get('asset_id'):
             relationships.append(dict(location, downstream='project', upstream=load['asset_id'],
                                       type='loads_model'))
         else:
+            message = '模型调用无法解析或追溯已达到上限。'
+            if 'model_id_candidates' in load or 'revision_candidates' in load:
+                message = '模型或版本存在候选值，需确认实际参数，未查询候选项。'
             problems.append(dict(location, target='project', code='unresolved_reference',
-                                 message='模型调用无法解析或追溯已达到上限。', reason=load['reason']))
+                                 message=message, reason=load['reason']))
     for edge in models.get('relationships', []):
         relationships.append({'downstream': edge['source'], 'upstream': edge['target'],
                               'type': edge['relation']})

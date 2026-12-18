@@ -10,6 +10,7 @@ from urllib.request import urlopen
 
 from .evidence import supplied_license
 from .license_rules import compare_licenses
+from .model_inference import ModelInference
 from .static_values import UNKNOWN, StaticCalls, static_value
 
 
@@ -75,13 +76,13 @@ def loader_signature(path):
     return signature
 
 
-def argument(node, keywords, env, position, name):
+def argument(node, keywords, position, name):
     if name in keywords:
-        return static_value(keywords[name], env)
+        return keywords[name]
     if position is not None and len(node.args) > position:
         if any(isinstance(a, ast.Starred) for a in node.args[:position + 1]):
             return UNKNOWN
-        return static_value(node.args[position], env)
+        return node.args[position]
     return UNKNOWN if None in keywords else None
 
 
@@ -104,12 +105,19 @@ def model_reference(library, value, revision, bases):
     return value, revision
 
 
+def valid_reference(library, value, bases):
+    return (repo_id(value) and not any((base / value).exists() for base in bases)
+            and (library != 'spacy' or '/' in value)
+            and not value.endswith(('.tar.gz', '.ckpt', '.pt', '.nemo', '.safetensors')))
+
+
 def model_loads(tree, external, source, root):
     libraries = LIBRARIES.intersection(external)
     if not libraries:
         return
     loads = []
     bases = {root, source.parent}
+    inference = ModelInference(tree, source)
 
     def collect(node, loader, env):
         path = loader.split('.')
@@ -118,20 +126,38 @@ def model_loads(tree, external, source, root):
             return
         library = path[0]
         keywords = {keyword.arg: keyword.value for keyword in node.keywords}
-        value = argument(node, keywords, env, *signature)
-        revision = argument(node, keywords, env, 1 if library == 'pyannote' else None, 'revision')
+        evidence = {}
+
+        def resolve(position, name, field):
+            expr = argument(node, keywords, position, name)
+            if expr is None or expr is UNKNOWN:
+                return expr
+            value = static_value(expr, env)
+            if value is not UNKNOWN:
+                return value
+            choices, certain = inference.strings(expr)
+            if certain:
+                evidence['inferred_by'] = 'astroid'
+                return choices[0]
+            if field == 'model_id':
+                choices = [item for item in choices if valid_reference(library, item, bases)]
+            if choices:
+                evidence['inferred_by'] = 'astroid'
+                evidence[field + '_candidates'] = choices
+            return UNKNOWN
+
+        value = resolve(*signature, 'model_id')
+        revision = resolve(1 if library == 'pyannote' else None, 'revision', 'revision')
         value, revision = model_reference(library, value, revision, bases)
         load = {
             'file': str(source), 'line': node.lineno, 'column': node.col_offset + 1,
             'loader': loader, 'model_id': value if isinstance(value, str) else None,
             'requested_revision': revision if isinstance(revision, str) else None,
-            'status': 'unresolved',
+            'status': 'unresolved', **evidence,
         }
         if not isinstance(value, str):
             load['reason'] = 'dynamic_model_id'
-        elif (not repo_id(value) or any((base / value).exists() for base in bases)
-              or library == 'spacy' and '/' not in value
-              or value.endswith(('.tar.gz', '.ckpt', '.pt', '.nemo', '.safetensors'))):
+        elif not valid_reference(library, value, bases):
             load['reason'] = 'local_path_or_invalid_model_id'
         elif revision is not None and (not isinstance(revision, str)
                                        or not revision.strip().strip('.')):

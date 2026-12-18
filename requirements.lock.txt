@@ -1,3 +1,4 @@
+astroid==4.4.1; python_version >= "3.11"
 attrs==26.1.0
 banal==1.1.2
 beartype==0.23.1

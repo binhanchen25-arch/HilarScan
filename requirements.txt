@@ -1,3 +1,4 @@
 scancode-toolkit[full]==32.5.0
+astroid==4.4.1; python_version >= "3.11"
 # plugincode 32.0.0 uses class hooks unsupported by pluggy 1.7.
 pluggy==1.6.0

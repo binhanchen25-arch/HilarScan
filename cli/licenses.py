@@ -150,7 +150,10 @@ def inspect_file(source, db_path=DEFAULT_DB, root=None, overrides=None, mapping=
     to the caller. The source is never executed and the database is read-only.
 
     ``check_models`` checks Hugging Face model references and their disclosed
-    lineage. ``flag_model_licenses`` flags matching model or dataset license
+    lineage. When installed, Astroid infers unresolved arguments, including
+    constants from sibling modules. Candidate IDs or revisions are retained
+    for review and do not trigger metadata queries.
+    ``flag_model_licenses`` flags matching model or dataset license
     labels for review. ``license_fallback(target)`` can return a license label
     or source URL for missing evidence. ``fetch_metadata(kind, id, revision)``
     can supply Hub API response objects from an alternative provider.
