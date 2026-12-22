@@ -206,6 +206,12 @@ def inspect_project(source, db_path=DEFAULT_DB, root=None, overrides=None, mappi
     root = resolve_root(source, root, source)
     errors = []
     paths = python_files(source, lambda error: errors.append(source_error(error.filename, error)))
+    # The CLI supplies source, root, db_path, and check_models from the source
+    # argument, --root, --db, and --models. It maps --flag-license to
+    # flag_model_licenses and --project-license to project_license.
+    # --ask-license enables license_fallback.
+    # This function prepares paths and errors. Python callers can also supply
+    # overrides, mapping, and fetch_metadata.
     return inspect_sources(source, root, paths, db_path, overrides, mapping, check_models,
                            flag_model_licenses, license_fallback, fetch_metadata, project_license,
                            errors=errors)
