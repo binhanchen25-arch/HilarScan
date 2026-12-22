@@ -1,5 +1,5 @@
-"""Project license discovery and evidence for concrete dependency versions."""
-from importlib import metadata, util
+"""Project license discovery and package name normalization."""
+from importlib import util
 import json
 from pathlib import Path
 import re
@@ -11,62 +11,10 @@ from .evidence import supplied_license
 
 ROOT = Path(__file__).resolve().parents[1]
 LICENSE_NAMES = re.compile(r'(?:license|licence|copying)(?:\.(?:txt|md|rst))?', re.I)
-PIN = re.compile(
-    r'([A-Za-z0-9][A-Za-z0-9._-]*)(?:\[[\w., -]+\])?\s*==\s*'
-    r'([0-9][A-Za-z0-9.+!_-]*)(?:\s+--hash=\S+)*'
-)
 
 
 def normalize(name):
     return re.sub(r'[-_.]+', '-', name).lower()
-
-
-def requirements_pins(root):
-    path = root / 'requirements.txt'
-    if path.is_symlink() or not path.is_file():
-        return {}
-    pins = {}
-    # Combine pip's line continuations before discarding standalone options.
-    text = re.sub(r'\\\r?\n', ' ', path.read_text(encoding='utf-8-sig'))
-    for line in text.splitlines():
-        match = PIN.fullmatch(line.split('#', 1)[0].strip())
-        if match:
-            name, version = match.groups()
-            pins.setdefault(normalize(name), set()).add(version)
-    return pins
-
-
-def package_versions(candidate, pins):
-    if pins:
-        return sorted(pins), 'requirements.txt'
-    try:
-        return [metadata.version(candidate)], 'installed_environment'
-    except metadata.PackageNotFoundError:
-        return [], None
-
-
-def inspect_dependency_version(db, candidate, spellings, pins, has_declaration):
-    versions, source = package_versions(candidate, pins)
-    result = {'package': candidate, 'version_source': source}
-    if len(versions) != 1:
-        return dict(result, status='ambiguous' if versions else 'version_unknown', versions=versions)
-
-    version = versions[0]
-    rows = []
-    declaration = 'license_expression' if has_declaration else 'NULL AS license_expression'
-    for name in {name.casefold(): name for name in sorted(spellings)}.values():
-        rows.extend(dict(row) for row in db.execute(f'''
-            SELECT DISTINCT name, version, "scancode-license", scan_status, {declaration}
-            FROM packages WHERE name COLLATE NOCASE = ? AND version = ?
-            ORDER BY name, scan_status, "scancode-license", license_expression
-        ''', (name, version)))
-    identified = any(
-        (row['license_expression'] or '').strip()
-        or row['scan_status'] == 'detected' and row['scancode-license']
-        for row in rows
-    )
-    status = 'found' if identified else 'license_missing' if rows else 'version_not_in_catalog'
-    return dict(result, version=version, status=status, license_results=rows)
 
 
 def scancode_expressions(texts):

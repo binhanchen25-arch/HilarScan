@@ -13,10 +13,8 @@ import tokenize
 
 from .evidence import supplied_license
 from .models import hub_metadata, inspect_models, model_loads
-from .project_evidence import (
-    inspect_dependency_version, inspect_project_license, normalize, requirements_pins,
-)
-from .silence import compare_package
+from .project_evidence import inspect_project_license, normalize
+from .silence import compare_package, package_licenses
 
 
 DEFAULT_DB = Path(__file__).resolve().parents[1] / 'data' / 'bq.sqlite'
@@ -157,8 +155,8 @@ def inspect_file(source, db_path=DEFAULT_DB, root=None, overrides=None, mapping=
     labels for review. ``license_fallback(target)`` can return a license label
     or source URL for missing evidence. ``fetch_metadata(kind, id, revision)``
     can supply Hub API response objects from an alternative provider.
-    Each import's ``compatibility`` compares its resolved release to the project
-    using SILENCE. Model checks use separate term-based rules.
+    Each import's ``compatibility`` uses the package license found by name
+    for the SILENCE comparison. Model checks use separate term-based rules.
     ``project_license`` overrides the automatically identified project license.
     """
     source = Path(source).resolve(strict=True)
@@ -252,14 +250,7 @@ def inspect_sources(source, root, paths, db_path, overrides, mapping, check_mode
             loads.extend(model_loads(tree, imports, path, root))
 
     db_path = Path(db_path).resolve(strict=True)
-    try:
-        pins = requirements_pins(root)
-    except (OSError, UnicodeError) as error:
-        if errors is None:
-            raise
-        errors.append(source_error(root / 'requirements.txt', error))
-        pins = {}
-    results = lookup_imports(source, db_path, external, overrides, mapping, license_fallback, pins)
+    results = lookup_imports(source, db_path, external, overrides, mapping, license_fallback)
     report = {'source': str(source), 'project_root': str(root), 'database': str(db_path),
               'imports': results, 'excluded_imports': excluded}
     if errors is not None:
@@ -275,7 +266,7 @@ def inspect_sources(source, root, paths, db_path, overrides, mapping, check_mode
     return report
 
 
-def lookup_imports(source, db_path, external, overrides, mapping, license_fallback, pins):
+def lookup_imports(source, db_path, external, overrides, mapping, license_fallback):
     overrides = overrides or {}
     if mapping is None:
         mapping = installed_mapping() if external.keys() - overrides.keys() else {}
@@ -286,7 +277,7 @@ def lookup_imports(source, db_path, external, overrides, mapping, license_fallba
                               for row in db.execute('PRAGMA table_info(packages)'))
         indexed = any(row['name'] == 'packages_name'
                       for row in db.execute('PRAGMA index_list(packages)'))
-        names, all_names, version_evidence = {}, None, {}
+        names, all_names = {}, None
         for module, occurrences in sorted(external.items()):
             if module in overrides:
                 candidates, resolution = [overrides[module]], 'explicit_mapping'
@@ -297,8 +288,10 @@ def lookup_imports(source, db_path, external, overrides, mapping, license_fallba
             else:
                 candidates, resolution = [module], 'same_name_candidate'
             matches, declarations = [], []
-            normalized = {normalize(candidate) for candidate in candidates}
-            for candidate in normalized - names.keys():
+            normalized = {}
+            for candidate in sorted(candidates):
+                normalized.setdefault(normalize(candidate), candidate)
+            for candidate in normalized.keys() - names.keys():
                 if all_names is not None:
                     names[candidate] = all_names.get(candidate, set())
                 elif indexed and re.fullmatch(r'[a-z0-9-]+', candidate):
@@ -312,61 +305,34 @@ def lookup_imports(source, db_path, external, overrides, mapping, license_fallba
             actual_names = sorted({name for candidate in normalized for name in names[candidate]})
             # Query actual DB spellings; do not assume import == distribution name.
             for name in {name.casefold(): name for name in actual_names}.values():
-                groups = [dict(row) for row in db.execute('''
+                matches.extend(dict(row) for row in db.execute('''
                     SELECT name, "scancode-license", scan_status,
-                           COUNT(DISTINCT version) AS version_count,
                            MIN(upload_time) AS first_upload_time,
                            MAX(upload_time) AS last_upload_time
                     FROM packages WHERE name COLLATE NOCASE = ?
                     GROUP BY name, "scancode-license", scan_status
                     ORDER BY name, "scancode-license", scan_status
-                ''', (name,))]
-                matches.extend(groups)
-                if has_declaration and any(group['scan_status'] == 'missing' for group in groups):
+                ''', (name,)))
+                if has_declaration:
                     declarations.extend(dict(row, source='package_metadata') for row in db.execute('''
                         SELECT name, TRIM(license_expression) AS license,
-                               COUNT(DISTINCT version) AS version_count,
                                MIN(upload_time) AS first_upload_time,
                                MAX(upload_time) AS last_upload_time
-                        FROM packages WHERE name COLLATE NOCASE = ? AND scan_status = 'missing'
+                        FROM packages WHERE name COLLATE NOCASE = ?
                             AND NULLIF(TRIM(license_expression), '') IS NOT NULL
                         GROUP BY name, TRIM(license_expression)
                         ORDER BY name, license
                     ''', (name,)))
             entry = {'import': module, 'occurrences': occurrences,
-                     'candidate_packages': sorted(set(candidates)),
+                     'candidate_packages': list(normalized.values()),
                      'resolution': resolution, 'status': 'found' if matches else 'not_found',
                      'license_results': matches}
             if declarations:
                 entry['license_evidence'] = declarations
-            for candidate in entry['candidate_packages']:
-                key = normalize(candidate)
-                if key not in version_evidence:
-                    version_evidence[key] = inspect_dependency_version(
-                        db, candidate, names[key], pins.get(key), has_declaration,
-                    )
-            entry['version_evidence'] = [
-                dict(version_evidence[normalize(candidate)], package=candidate)
-                for candidate in entry['candidate_packages']
-            ]
             results.append(entry)
 
     for entry in results:
-        versions = [item for item in entry.get('version_evidence', ()) if 'version' in item]
-        if len(versions) == 1:
-            evidence = versions[0]
-            if evidence['status'] != 'found':
-                answer = supplied_license(license_fallback, {
-                    'kind': 'package', 'import': entry['import'], 'source': str(source),
-                    'candidates': [evidence['package']], 'occurrences': entry['occurrences'],
-                    'version': evidence['version'],
-                })
-                if answer:
-                    evidence['user_evidence'] = answer
-            continue
-        if entry.get('license_evidence') or any(
-                row['scan_status'] == 'detected' and row['scancode-license']
-                for row in entry['license_results']):
+        if package_licenses(entry):
             continue
         answer = supplied_license(license_fallback, {
             'kind': 'package', 'import': entry['import'], 'source': str(source),

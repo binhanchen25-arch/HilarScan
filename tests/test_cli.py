@@ -27,7 +27,7 @@ class LicenseInspectionTests(unittest.TestCase):
                 ('actual-dist', '1', '2020', 'BSD-3-Clause', 'detected'),
             ])
 
-    def test_import_filtering_and_version_differences(self):
+    def test_import_filtering_and_distinct_licenses(self):
         (self.root / 'helper.py').write_text('')
         (self.root / 'src' / 'internal').mkdir(parents=True)
         self.source.write_text('''
@@ -46,9 +46,8 @@ raise RuntimeError("must never execute")
         entries = {row['import']: row for row in result['imports']}
         self.assertEqual(set(entries), {'PIL', 'dateutil', 'not_installed'})
         self.assertEqual(len(entries['PIL']['occurrences']), 2)
-        groups = {row['scancode-license']: row['version_count']
-                  for row in entries['PIL']['license_results']}
-        self.assertEqual(groups, {'MIT': 2, 'HPND': 1})
+        labels = [row['scancode-license'] for row in entries['PIL']['license_results']]
+        self.assertCountEqual(labels, ['MIT', 'HPND'])
         self.assertEqual(entries['not_installed']['status'], 'not_found')
         reasons = [row['reason'] for row in result['excluded_imports']]
         self.assertEqual(reasons.count('relative'), 2)
@@ -98,39 +97,30 @@ raise RuntimeError("must never execute")
         self.assertEqual(entries['kelvin']['license_results'][0]['name'], 'Kelvin')
         self.assertEqual(entries['absent_package']['status'], 'not_found')
 
-    def test_project_license_and_exact_dependency_evidence(self):
+    def test_project_license_and_package_lookup_ignore_pins(self):
         self.source.write_text('import PIL\nimport dateutil\n', encoding='utf-8')
         license_file = self.root / 'LICENSE.md'
         license_file.write_text('SPDX-License-Identifier: Apache-2.0\n', encoding='utf-8')
         (self.root / 'requirements.txt').write_text(
-            'pillow==3 # selected release\npython_dateutil==2\n', encoding='utf-8'
+            'pillow==3\npython_dateutil==2\npython-dateutil==3\n', encoding='utf-8'
         )
-        asked = []
-
-        def ask(target):
-            asked.append(target)
-            return 'https://example.org/dateutil/2/LICENSE'
-
         with patch('cli.project_evidence.scancode_expressions',
                    return_value=[{'status': 'identified', 'license': 'Apache-2.0'}]):
-            report = inspect_project(self.root, self.db, mapping={}, license_fallback=ask)
+            report = inspect_project(self.root, self.db, mapping={}, license_fallback=self.fail)
         self.assertEqual(report['project_license']['license'], 'Apache-2.0')
         self.assertEqual(report['project_license']['files'][0]['file'], str(license_file))
         dependencies = {row['import']: row for row in report['imports']}
-        pillow = dependencies['PIL']['version_evidence'][0]
-        self.assertEqual((pillow['version'], pillow['version_source']), ('3', 'requirements.txt'))
-        self.assertEqual([row['scancode-license'] for row in pillow['license_results']], ['HPND'])
-        dateutil = dependencies['dateutil']['version_evidence'][0]
-        self.assertEqual(dateutil['status'], 'version_not_in_catalog')
-        self.assertEqual(dateutil['license_results'], [])
-        self.assertEqual(dateutil['user_evidence']['source'], 'user')
-        self.assertEqual([target['version'] for target in asked], ['2'])
+        self.assertCountEqual(dependencies['PIL']['compatibility']['license_candidates'],
+                              ['HPND', 'MIT'])
+        dateutil = dependencies['dateutil']
+        self.assertNotIn('version_evidence', dateutil)
+        self.assertEqual(dateutil['compatibility']['upstream_license'], 'Apache-2.0')
+        self.assertEqual(dateutil['compatibility']['status'], 'compatible')
 
-    def test_separate_root_declarations_and_ambiguous_pins(self):
+    def test_separate_root_declarations(self):
         self.source.write_text('import PIL\n', encoding='utf-8')
         (self.root / 'LICENSE').write_text('SPDX-License-Identifier: MIT\n', encoding='utf-8')
         (self.root / 'COPYING').write_text('SPDX-License-Identifier: ISC\n', encoding='utf-8')
-        (self.root / 'requirements.txt').write_text('Pillow==1\nPILLOW==2\n', encoding='utf-8')
         with patch('cli.project_evidence.scancode_expressions', return_value=[
             {'status': 'identified', 'license': 'ISC'},
             {'status': 'identified', 'license': 'MIT'},
@@ -138,22 +128,17 @@ raise RuntimeError("must never execute")
             result = inspect_project(self.root, self.db, mapping={})
         self.assertEqual(result['project_license']['status'], 'ambiguous')
         self.assertEqual(len(result['project_license']['files']), 2)
-        evidence = result['imports'][0]['version_evidence'][0]
-        self.assertEqual(evidence['status'], 'ambiguous')
-        self.assertEqual(evidence['versions'], ['1', '2'])
 
-    def test_project_license_text_and_installed_version_fallback(self):
-        self.source.write_text('import PIL\n', encoding='utf-8')
+    def test_project_license_text_and_name_lookup_without_installed_version(self):
+        self.source.write_text('import dateutil\n', encoding='utf-8')
         (self.root / 'LICENSE').write_text('A full license without an SPDX header.\n', encoding='utf-8')
         with patch('cli.project_evidence.scancode_expressions',
                    return_value=[{'status': 'identified', 'license': 'MIT'}]) as scan:
-            with patch('cli.project_evidence.metadata.version', return_value='2'):
+            with patch('importlib.metadata.version', side_effect=AssertionError):
                 result = inspect_project(self.root, self.db, mapping={})
         scan.assert_called_once_with(['A full license without an SPDX header.\n'])
         self.assertEqual(result['project_license']['files'][0]['source'], 'scancode')
-        evidence = result['imports'][0]['version_evidence'][0]
-        self.assertEqual(evidence['version_source'], 'installed_environment')
-        self.assertEqual(evidence['license_results'][0]['version'], '2')
+        self.assertEqual(result['imports'][0]['compatibility']['upstream_license'], 'Apache-2.0')
 
     def test_root_detection_and_absolute_project_import(self):
         (self.root / 'pyproject.toml').write_text('')

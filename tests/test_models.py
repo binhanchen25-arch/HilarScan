@@ -18,8 +18,6 @@ class ModelInspectionTests(unittest.TestCase):
         self.addCleanup(temp.cleanup)
         self.root = Path(temp.name)
         self.source = self.root / 'example.py'
-        # Use the fixture releases even on hosts with other versions installed.
-        (self.root / 'requirements.txt').write_text('Pillow==1\ntransformers==1\npeft==1\n')
         self.db = self.root / 'licenses.sqlite'
         with sqlite3.connect(self.db) as db:
             db.execute('''CREATE TABLE packages (

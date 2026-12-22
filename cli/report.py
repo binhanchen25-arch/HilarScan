@@ -26,38 +26,22 @@ def relative_path(path, root):
 def package_problems(entry, locations):
     """Retain package lookup gaps without exporting package license records."""
     common = {'target': 'package:' + entry['import'], 'locations': locations}
-    evidence = entry.get('license_evidence', [])
-    versions = entry['version_evidence']
-    manual = [item for item in evidence if item.get('source') == 'user']
-    manual.extend(item['user_evidence'] for item in versions if item.get('user_evidence'))
-    if manual:
-        common['user_evidence'] = manual[0]
+    for item in entry.get('license_evidence', []):
+        if item['source'] == 'user':
+            common['user_evidence'] = item
     if entry['status'] == 'not_found':
         return [dict(common, code='package_not_found', message='本地库未收录候选包。')]
-    problems = []
-    for version in versions:
-        status = version['status']
-        detail = dict(common, target='package:' + version['package'])
-        if 'version' in version:
-            detail['version'] = version['version']
-        supplied = version.get('user_evidence', {})
-        if supplied:
-            detail['user_evidence'] = supplied
-        if status == 'version_not_in_catalog':
-            problems.append(dict(detail, code='version_not_found', message='本地库未收录目标包版本。'))
-        elif status == 'ambiguous':
-            problems.append(dict(detail, code='unresolved_reference', message='依赖版本存在多个候选。'))
-        elif status == 'version_unknown':
-            problems.append(dict(detail, code='version_unknown', message='未能确定依赖的实际版本。'))
-        elif status == 'license_missing' and not supplied.get('license'):
-            problems.append(dict(detail, code='license_missing', message='目标包版本的许可证尚未确定。'))
     if len(entry['candidate_packages']) > 1:
-        problems.append(dict(common, code='unresolved_reference', message='导入名对应多个候选发行包。'))
-    return problems
+        return [dict(common, code='unresolved_reference', message='导入名对应多个候选发行包。')]
+    comparison = entry['compatibility']
+    if not comparison['upstream_license'] and not comparison.get('license_candidates'):
+        common['target'] = 'package:' + entry['candidate_packages'][0]
+        return [dict(common, code='license_missing', message='依赖包的许可证尚未确定。')]
+    return []
 
 
 def report_packages(scan, root, problems):
-    """Combine import sites for each conflicting distribution and release."""
+    """Combine import sites for each conflicting distribution."""
     conflicts = {}
     project_license = scan['project_license'].get('license')
     if scan['imports'] and project_license and project_license.casefold() not in matrix():
@@ -70,24 +54,20 @@ def report_packages(scan, root, problems):
         ]
         problems.extend(package_problems(entry, locations))
         comparison = entry['compatibility']
-        if comparison['status'] == 'compatible':
+        if comparison['status'] == 'compatible' or len(entry['candidate_packages']) != 1:
             continue
-        if len(entry['version_evidence']) != 1 or 'version' not in entry['version_evidence'][0]:
-            continue
-        version, = entry['version_evidence']
-        name = version['package']
-        detail = {'target': 'package:' + name, 'version': version['version'], 'locations': locations}
+        name, = entry['candidate_packages']
+        detail = {'target': 'package:' + name, 'locations': locations}
         if comparison.get('license_candidates'):
             problems.append(dict(detail, code='unresolved_reference',
                                  licenses=comparison['license_candidates'],
-                                 message='目标包版本的许可证证据不一致。'))
+                                 message='依赖包的许可证证据不一致。'))
         elif comparison.get('reason') == 'rule_missing':
             problems.append(dict(detail, code='rule_missing', license=comparison['upstream_license'],
                                  message='SILENCE 矩阵未收录该依赖许可证。'))
         elif comparison['status'] == 'conflict':
-            key = (normalize(name), version['version'])
-            conflict = conflicts.setdefault(key, {
-                'downstream': 'project', 'upstream': detail['target'], 'version': version['version'],
+            conflict = conflicts.setdefault(normalize(name), {
+                'downstream': 'project', 'upstream': detail['target'],
                 'method': comparison['method'], 'matrix_value': comparison['matrix_value'],
                 'downstream_license': comparison['downstream_license'],
                 'upstream_license': comparison['upstream_license'], 'locations': [],

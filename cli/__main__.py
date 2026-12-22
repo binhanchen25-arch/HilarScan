@@ -11,8 +11,6 @@ from .report import build_report
 def ask_license(target):
     if target['kind'] == 'package':
         label = ', '.join(target['candidates'])
-        if target.get('version'):
-            label += f"=={target['version']}"
         label = f"import {target['import']} ({label})"
     elif target['kind'] == 'project':
         label = f"项目 {target['id']}"

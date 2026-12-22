@@ -94,7 +94,6 @@ class CompactReportTests(unittest.TestCase):
         codes = {(item['target'], item['code']) for item in report['problems']}
         self.assertTrue({
             ('package:absent_package', 'package_not_found'),
-            ('package:old_package', 'version_not_found'),
             ('package:missing_license', 'license_missing'),
             ('model:org/base@', 'rule_missing'),
             ('model:org/base@', 'datasets_not_disclosed'),
@@ -103,6 +102,8 @@ class CompactReportTests(unittest.TestCase):
             ('project', 'scan_error'),
             ('project', 'unresolved_reference'),
         }.issubset(codes))
+        self.assertFalse(any(target == 'package:old_package' for target, code in codes))
+        self.assertEqual(report['summary']['packages_checked'], 2)
         self.assertEqual(report['summary']['problems'], len(report['problems']))
         self.assertEqual(sum(item['code'] == 'rule_missing' for item in report['problems']), 1)
         self.assertNotIn('requested_revision', json.dumps(report))
@@ -201,7 +202,7 @@ class CompactReportTests(unittest.TestCase):
                     main()
                 report = json.loads(out.getvalue())
                 self.assertEqual(report['summary']['conflicts'], count)
-                self.assertEqual(report['summary']['packages_checked'], 1)
+                self.assertEqual(report['summary']['packages_checked'], 2)
                 package, = [c for c in report['conflicts'] if c.get('method') == 'silence']
                 self.assertEqual(package['upstream'], 'package:transformers')
                 self.assertEqual([(loc['file'], loc['line']) for loc in package['locations']],

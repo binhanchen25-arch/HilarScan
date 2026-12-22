@@ -28,13 +28,11 @@ def matrix():
         return rows
 
 
-def version_licenses(version):
-    """Keep distinct declarations and detections for this release only."""
-    evidence = [version.get('user_evidence', {}).get('license')]
-    for row in version.get('license_results', []):
-        evidence.append(row.get('license_expression'))
-        if row['scan_status'] == 'detected':
-            evidence.append(row['scancode-license'])
+def package_licenses(entry):
+    """Collect distinct declared, supplied and detected licenses for a package."""
+    evidence = [item.get('license') for item in entry.get('license_evidence', [])]
+    evidence.extend(row['scancode-license'] for row in entry['license_results']
+                    if row['scan_status'] == 'detected')
     labels = {}
     for value in evidence:
         if value and value.strip():
@@ -45,10 +43,9 @@ def version_licenses(version):
 def compare_package(entry, project_license):
     result = {'method': 'silence', 'status': 'not_evaluated',
               'downstream_license': project_license, 'upstream_license': None}
-    versions = entry['version_evidence']
-    if len(versions) != 1 or 'version' not in versions[0]:
+    if len(entry['candidate_packages']) != 1:
         return result
-    labels = version_licenses(versions[0])
+    labels = package_licenses(entry)
     if len(labels) > 1:
         return dict(result, license_candidates=labels)
     if not labels:
