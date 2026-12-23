@@ -1,5 +1,6 @@
 """Stream BigQuery JSONL into SQLite and scan each distinct license with ScanCode."""
 import argparse
+from contextlib import closing
 import gc
 import hashlib
 import importlib.metadata
@@ -8,6 +9,8 @@ import multiprocessing
 from pathlib import Path
 import sqlite3
 import time
+
+from cli.package_names import build_package_names, has_package_names
 
 
 ROOT = Path(__file__).resolve().parent
@@ -61,9 +64,18 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--input', type=Path)
     parser.add_argument('--db', type=Path, default=ROOT / 'data/bq.sqlite')
-    parser.add_argument('--import-only', action='store_true')
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument('--import-only', action='store_true')
+    mode.add_argument('--rebuild-package-names', action='store_true',
+                      help='Refresh the normalized name index from an existing --db without the JSONL input')
     parser.add_argument('--workers', type=int, default=1, help='Linux fork workers sharing the ScanCode index')
     args = parser.parse_args()
+    if args.rebuild_package_names:
+        uri = args.db.resolve(strict=True).as_uri() + '?mode=rw'
+        with closing(sqlite3.connect(uri, uri=True)) as db, db:
+            db.execute('BEGIN IMMEDIATE')
+            build_package_names(db)
+        return
     if args.workers < 1:
         parser.error('--workers must be positive')
     sources = sorted((ROOT / 'data').glob('bq*.json'))
@@ -131,7 +143,12 @@ def main():
                         print(f'Imported {number:,} rows', flush=True)
             db.execute('CREATE INDEX IF NOT EXISTS packages_license ON packages(license)')
             db.execute('CREATE INDEX IF NOT EXISTS packages_name ON packages(name COLLATE NOCASE)')
+            build_package_names(db)
             db.execute('INSERT OR REPLACE INTO metadata VALUES (?, ?)', ('import_complete', 'true'))
+    elif not has_package_names(db):
+        with db:
+            db.execute('BEGIN IMMEDIATE')
+            build_package_names(db)
     print('Package counts:', db.execute('SELECT scan_status, COUNT(*) FROM packages GROUP BY scan_status').fetchall(), flush=True)
     if args.import_only:
         db.close()

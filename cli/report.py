@@ -3,7 +3,7 @@ import json
 from pathlib import Path
 
 from .license_rules import asset_license, profiles
-from .project_evidence import normalize
+from .package_names import normalize
 from .silence import matrix
 
 

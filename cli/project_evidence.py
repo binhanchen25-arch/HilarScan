@@ -1,4 +1,4 @@
-"""Project license discovery and package name normalization."""
+"""Project license discovery."""
 from importlib import util
 import json
 from pathlib import Path
@@ -11,10 +11,6 @@ from .evidence import supplied_license
 
 ROOT = Path(__file__).resolve().parents[1]
 LICENSE_NAMES = re.compile(r'(?:license|licence|copying)(?:\.(?:txt|md|rst))?', re.I)
-
-
-def normalize(name):
-    return re.sub(r'[-_.]+', '-', name).lower()
 
 
 def scancode_expressions(texts):

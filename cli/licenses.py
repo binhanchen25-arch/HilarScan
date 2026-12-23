@@ -5,7 +5,6 @@ from importlib import metadata
 import os
 from pathlib import Path
 import pkgutil
-import re
 import sqlite3
 import sys
 import sysconfig
@@ -13,7 +12,8 @@ import tokenize
 
 from .evidence import supplied_license
 from .models import hub_metadata, inspect_models, model_loads
-from .project_evidence import inspect_project_license, normalize
+from .package_names import build_package_names, has_package_names, normalize
+from .project_evidence import inspect_project_license
 from .silence import compare_package, package_licenses
 
 
@@ -30,28 +30,6 @@ ALIASES = {
     'dotenv': ['python-dotenv'],
     'OpenSSL': ['pyOpenSSL'],
 }
-
-
-def indexed_package_names(db, normalized):
-    """Narrow the lookup with the existing name index before normalizing."""
-    prefix, separator, _ = normalized.partition('-')
-    if 'k' in prefix:
-        # SQLite NOCASE is ASCII-only. Python also lowercases K to k.
-        head = prefix.split('k', 1)[0]
-        patterns = [head + 'k%', head + 'K%']
-    elif separator:
-        patterns = [prefix + suffix for suffix in ('-%', '.%', r'\_%')]
-    else:
-        return {name for (name,) in db.execute(
-            'SELECT DISTINCT name FROM packages WHERE name COLLATE NOCASE = ?', (normalized,)
-        ) if normalize(name) == normalized}
-    return {
-        name for pattern in patterns
-        for (name,) in db.execute(
-            r"SELECT DISTINCT name FROM packages WHERE name LIKE ? ESCAPE '\'", (pattern,)
-        )
-        if normalize(name) == normalized
-    }
 
 
 def project_root(source):
@@ -275,9 +253,10 @@ def lookup_imports(source, db_path, external, overrides, mapping, license_fallba
         db.row_factory = sqlite3.Row
         has_declaration = any(row['name'] == 'license_expression'
                               for row in db.execute('PRAGMA table_info(packages)'))
-        indexed = any(row['name'] == 'packages_name'
-                      for row in db.execute('PRAGMA index_list(packages)'))
-        names, all_names = {}, None
+        if external and not has_package_names(db):
+            # Older catalogs are opened read-only. Keep their lookup local to this connection.
+            build_package_names(db, temporary=True)
+        names = {}
         for module, occurrences in sorted(external.items()):
             if module in overrides:
                 candidates, resolution = [overrides[module]], 'explicit_mapping'
@@ -292,19 +271,12 @@ def lookup_imports(source, db_path, external, overrides, mapping, license_fallba
             for candidate in sorted(candidates):
                 normalized.setdefault(normalize(candidate), candidate)
             for candidate in normalized.keys() - names.keys():
-                if all_names is not None:
-                    names[candidate] = all_names.get(candidate, set())
-                elif indexed and re.fullmatch(r'[a-z0-9-]+', candidate):
-                    names[candidate] = indexed_package_names(db, candidate)
-                else:
-                    all_names = {}
-                    for (name,) in db.execute('SELECT DISTINCT name FROM packages'):
-                        if name:
-                            all_names.setdefault(normalize(name), set()).add(name)
-                    names[candidate] = all_names.get(candidate, set())
-            actual_names = sorted({name for candidate in normalized for name in names[candidate]})
-            # Query actual DB spellings; do not assume import == distribution name.
-            for name in {name.casefold(): name for name in actual_names}.values():
+                # Deduplicate with the same collation as the packages lookup below.
+                names[candidate] = [row[0] for row in db.execute('''
+                    SELECT DISTINCT original_name COLLATE NOCASE
+                    FROM package_names WHERE normalized_name = ?
+                ''', (candidate,))]
+            for name in sorted(name for candidate in normalized for name in names[candidate]):
                 matches.extend(dict(row) for row in db.execute('''
                     SELECT name, "scancode-license", scan_status,
                            MIN(upload_time) AS first_upload_time,

@@ -5,6 +5,8 @@ import unittest
 from unittest.mock import patch
 
 from cli import inspect_file, inspect_project
+from cli.package_names import build_package_names, has_package_names
+from scan_bq import main as scan_bq
 
 
 class LicenseInspectionTests(unittest.TestCase):
@@ -85,17 +87,53 @@ raise RuntimeError("must never execute")
                 ('MY__PACKAGE', '3', '2022', 'Apache-2.0', 'detected'),
                 ('my_package_extra', '1', '2020', 'BSD-3-Clause', 'detected'),
                 ('Kelvin', '1', '2020', 'MIT', 'detected'),
+                ('Kelvin', '2', '2021', 'ISC', 'detected'),
+                ('kelvin', '3', '2022', 'MIT', 'detected'),
             ])
         original = inspect_file(self.source, self.db, root=self.root, mapping={})
         with sqlite3.connect(self.db) as db:
+            self.assertFalse(has_package_names(db))
             db.execute('CREATE INDEX packages_name ON packages(name COLLATE NOCASE)')
-        indexed = inspect_file(self.source, self.db, root=self.root, mapping={})
+            build_package_names(db)
+        with patch('cli.licenses.build_package_names', side_effect=AssertionError):
+            indexed = inspect_file(self.source, self.db, root=self.root, mapping={})
         self.assertEqual(indexed, original)
         entries = {row['import']: row for row in indexed['imports']}
         self.assertEqual({row['name'] for row in entries['my_package']['license_results']},
                          {'My.Package', 'MY__PACKAGE', 'my--package'})
-        self.assertEqual(entries['kelvin']['license_results'][0]['name'], 'Kelvin')
+        self.assertCountEqual([row['name'] for row in entries['kelvin']['license_results']],
+                              ['Kelvin', 'Kelvin', 'kelvin'])
         self.assertEqual(entries['absent_package']['status'], 'not_found')
+
+    def test_import_and_rebuild_package_names(self):
+        source = self.root / 'packages.jsonl'
+        source.write_text(
+            '{"name":"My.Package","version":"1"}\n'
+            '{"name":"My.Package","version":"2"}\n'
+            '{"name":"my__package"}\n{"name":""}\n{"name":null}\n',
+            encoding='utf-8',
+        )
+        catalog = self.root / 'imported.sqlite'
+        command = ['scan_bq.py', '--db', str(catalog)]
+        load = [*command, '--input', str(source), '--import-only']
+        expected = [('my-package', 'My.Package'), ('my-package', 'my__package')]
+        query = 'SELECT normalized_name, original_name FROM package_names ORDER BY original_name'
+        with patch('sys.argv', load):
+            scan_bq()
+            with sqlite3.connect(catalog) as db:
+                self.assertEqual(db.execute(query).fetchall(), expected)
+                db.execute('DROP TABLE package_names')
+            # A completed import from an older version needs only the missing table.
+            scan_bq()
+        with sqlite3.connect(catalog) as db:
+            self.assertEqual(db.execute(query).fetchall(), expected)
+            db.execute("UPDATE packages SET name = 'new_name' WHERE name = 'my__package'")
+        source.unlink()
+        with patch('sys.argv', [*command, '--rebuild-package-names']):
+            scan_bq()
+        with sqlite3.connect(catalog) as db:
+            self.assertEqual(db.execute(query).fetchall(), [expected[0], ('new-name', 'new_name')])
+            self.assertEqual(db.execute('SELECT COUNT(*) FROM packages').fetchone()[0], 5)
 
     def test_project_license_and_package_lookup_ignore_pins(self):
         self.source.write_text('import PIL\nimport dateutil\n', encoding='utf-8')
