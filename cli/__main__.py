@@ -5,6 +5,7 @@ from pathlib import Path
 import sys
 
 from .licenses import DEFAULT_DB, inspect_file, inspect_project
+from .models import MODEL_ENGINES, validate_model_engine
 from .report import build_report
 
 
@@ -31,6 +32,8 @@ def main():
     parser.add_argument('-o', '--output', type=Path, metavar='FILE',
                         help='Save the JSON report to a UTF-8 file')
     parser.add_argument('--models', action='store_true', help='Check Hugging Face model lineage')
+    parser.add_argument('--model-engine', choices=MODEL_ENGINES,
+                        help='Model argument inference (default: astroid when installed, otherwise basic)')
     parser.add_argument('--flag-license', action='append', default=[], metavar='LICENSE',
                         help='Flag a model or dataset license label (repeatable)')
     parser.add_argument('--project-license', metavar='LICENSE',
@@ -40,8 +43,15 @@ def main():
     args = parser.parse_args()
     if args.flag_license and not args.models:
         parser.error('--flag-license requires --models')
+    if args.model_engine and not args.models:
+        parser.error('--model-engine requires --models')
+    try:
+        validate_model_engine(args.model_engine)
+    except ValueError as error:
+        parser.error(str(error))
     inspect = inspect_project if args.source.is_dir() else inspect_file
     report = inspect(args.source, db_path=args.db, root=args.root, check_models=args.models,
+                     model_engine=args.model_engine,
                      flag_model_licenses=args.flag_license, project_license=args.project_license,
                      license_fallback=ask_license if args.ask_license else None)
     output = json.dumps(build_report(report), ensure_ascii=False, indent=2) + '\n'

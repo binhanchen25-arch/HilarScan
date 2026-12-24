@@ -11,7 +11,7 @@ import sysconfig
 import tokenize
 
 from .evidence import supplied_license
-from .models import hub_metadata, inspect_models, model_loads
+from .models import hub_metadata, inspect_models, model_loads, validate_model_engine
 from .package_names import build_package_names, has_package_names, normalize
 from .project_evidence import inspect_project_license
 from .silence import compare_package, package_licenses
@@ -116,7 +116,7 @@ def collect_imports(source, root, *, tree=None, standard=None):
 
 def inspect_file(source, db_path=DEFAULT_DB, root=None, overrides=None, mapping=None, *,
                  check_models=False, flag_model_licenses=(), license_fallback=None,
-                 fetch_metadata=None, project_license=None):
+                 fetch_metadata=None, project_license=None, model_engine=None):
     """Return import/license analysis for one Python file as a dictionary.
 
     ``root`` identifies project modules; omitted roots are inferred from project
@@ -126,9 +126,10 @@ def inspect_file(source, db_path=DEFAULT_DB, root=None, overrides=None, mapping=
     to the caller. The source is never executed and the database is read-only.
 
     ``check_models`` checks Hugging Face model references and their disclosed
-    lineage. When installed, Astroid infers unresolved arguments, including
-    constants from sibling modules. Candidate IDs or revisions are retained
-    for review and do not trigger metadata queries.
+    lineage. By default, Astroid infers unresolved arguments when installed.
+    Set ``model_engine`` to "astroid" to require it or "basic" for constant
+    propagation only. Candidate IDs or revisions are retained for review
+    and do not trigger metadata queries.
     ``flag_model_licenses`` flags matching model or dataset license
     labels for review. ``license_fallback(target)`` can return a license label
     or source URL for missing evidence. ``fetch_metadata(kind, id, revision)``
@@ -140,7 +141,8 @@ def inspect_file(source, db_path=DEFAULT_DB, root=None, overrides=None, mapping=
     source = Path(source).resolve(strict=True)
     root = resolve_root(source, root, project_root(source) if root is None else None)
     return inspect_sources(source, root, (source,), db_path, overrides, mapping, check_models,
-                           flag_model_licenses, license_fallback, fetch_metadata, project_license)
+                           flag_model_licenses, license_fallback, fetch_metadata, project_license,
+                           model_engine=model_engine)
 
 
 def resolve_root(source, root, default):
@@ -170,7 +172,7 @@ def python_files(directory, on_error):
 
 def inspect_project(source, db_path=DEFAULT_DB, root=None, overrides=None, mapping=None, *,
                     check_models=False, flag_model_licenses=(), license_fallback=None,
-                    fetch_metadata=None, project_license=None):
+                    fetch_metadata=None, project_license=None, model_engine=None):
     """Scan Python sources under a directory and share lookups across files.
 
     The options are the same as for ``inspect_file``. Individual traversal and
@@ -184,13 +186,13 @@ def inspect_project(source, db_path=DEFAULT_DB, root=None, overrides=None, mappi
     paths = python_files(source, lambda error: errors.append(source_error(error.filename, error)))
     # The CLI supplies source, root, db_path, and check_models from the source
     # argument, --root, --db, and --models. It maps --flag-license to
-    # flag_model_licenses and --project-license to project_license.
-    # --ask-license enables license_fallback.
+    # flag_model_licenses, --project-license to project_license, and
+    # --model-engine to model_engine. --ask-license enables license_fallback.
     # This function prepares paths and errors. Python callers can also supply
     # overrides, mapping, and fetch_metadata.
     return inspect_sources(source, root, paths, db_path, overrides, mapping, check_models,
                            flag_model_licenses, license_fallback, fetch_metadata, project_license,
-                           errors=errors)
+                           errors=errors, model_engine=model_engine)
 
 
 def source_error(path, error):
@@ -202,7 +204,8 @@ def source_error(path, error):
 
 def inspect_sources(source, root, paths, db_path, overrides, mapping, check_models,
                     flag_model_licenses, license_fallback, fetch_metadata, project_license,
-                    *, errors=None):
+                    *, errors=None, model_engine=None):
+    validate_model_engine(model_engine)
     external, excluded, loads, files = {}, [], [], []
     standard = stdlib_names()
     for path in paths:
@@ -225,7 +228,7 @@ def inspect_sources(source, root, paths, db_path, overrides, mapping, check_mode
         for module, occurrences in imports.items():
             external.setdefault(module, []).extend(occurrences)
         if check_models:
-            loads.extend(model_loads(tree, imports, path, root))
+            loads.extend(model_loads(tree, imports, path, root, model_engine=model_engine))
 
     db_path = Path(db_path).resolve(strict=True)
     results = lookup_imports(source, db_path, external, overrides, mapping, license_fallback)

@@ -1,4 +1,4 @@
-"""Regression tests for the Astroid fallback used by --models."""
+"""Regression tests for the model argument inference engines."""
 import ast
 from importlib.util import find_spec
 from pathlib import Path
@@ -8,11 +8,13 @@ from textwrap import dedent
 import unittest
 from unittest.mock import patch
 
-from cli import build_report, inspect_file
-from cli.models import model_loads
+from cli import build_report, inspect_file, inspect_project
+from cli.models import MODEL_ENGINES, model_loads
 
 
 class ModelFixture(unittest.TestCase):
+    engine = None
+
     def setUp(self):
         temp = tempfile.TemporaryDirectory()
         self.addCleanup(temp.cleanup)
@@ -22,7 +24,8 @@ class ModelFixture(unittest.TestCase):
     def loads(self, text):
         tree = ast.parse(dedent(text).strip())
         before = ast.dump(tree)
-        result = list(model_loads(tree, {'transformers', 'spacy'}, self.source, self.root))
+        result = list(model_loads(tree, {'transformers', 'spacy'}, self.source, self.root,
+                                  model_engine=self.engine))
         self.assertEqual(ast.dump(tree), before)
         return result
 
@@ -51,6 +54,18 @@ class ModelInferenceTests(ModelFixture):
 
 @unittest.skipUnless(find_spec('astroid'), 'Requires Astroid')
 class AstroidTests(ModelFixture):
+    engine = 'astroid'
+
+    def test_default_matches_explicit_astroid(self):
+        text = """
+            from transformers import AutoModel as M
+            M.from_pretrained(['org/model'][0])
+        """
+        explicit = self.loads(text)
+        self.engine = None
+        self.assertEqual(self.loads(text), explicit)
+        self.assertEqual(explicit[0]['inferred_by'], 'astroid')
+
     def test_class_list_and_loop(self):
         loads = self.loads("""
             from transformers import pipeline
@@ -66,7 +81,7 @@ class AstroidTests(ModelFixture):
         """)
         self.assertEqual([(x['model_id'], x['line']) for x in loads],
                          [('org/small', 8), ('org/small', 10)])
-        self.assertTrue(all(x['inferred_by'] == 'astroid' for x in loads))
+        self.assertTrue(all(x['inferred_by'] == self.engine for x in loads))
 
     def test_attributes_dict_index_and_same_line_calls(self):
         a, b = self.loads("""
@@ -162,12 +177,38 @@ class AstroidTests(ModelFixture):
             return {'cardData': {'license': 'apache-2.0', 'datasets': [], 'base_model': []}}
 
         scan = inspect_file(self.source, db, check_models=True, mapping={}, project_license='MIT',
-                            fetch_metadata=lookup)
+                            fetch_metadata=lookup, model_engine=self.engine)
         self.assertEqual(fetched, [('model', 'org/main', 'v1')])
         report = build_report(scan)
         self.assertEqual(len(report['conflicts']), 1)
-        self.assertEqual(report['relationships'][0]['inferred_by'], 'astroid')
+        self.assertEqual(report['relationships'][0]['inferred_by'], self.engine)
         problems = [p for p in report['problems'] if p['code'] == 'unresolved_reference']
         self.assertEqual(problems[0]['model_id_candidates'], ['org/fallback'])
         self.assertEqual(problems[1]['revision_candidates'], ['v2'])
         self.assertEqual(problems[2]['reason'], 'unresolved_revision')
+
+
+class EngineSelectionTests(ModelFixture):
+    def test_supported_engines_and_empty_project_validation(self):
+        self.assertEqual(set(MODEL_ENGINES), {'astroid', 'basic'})
+        with self.assertRaisesRegex(ValueError, 'Unknown model engine'):
+            inspect_project(self.root, check_models=True, model_engine='unknown')
+
+    def test_basic_uses_only_constant_propagation(self):
+        self.engine = 'basic'
+        with patch('cli.models.ModelInference', side_effect=AssertionError):
+            a, b = self.loads("""
+                from transformers import AutoModel as M
+                M.from_pretrained('org/' + 'base')
+                M.from_pretrained(['org/model'][0])
+            """)
+        self.assertEqual(a['model_id'], 'org/base')
+        self.assertEqual(b['status'], 'unresolved')
+
+    def test_explicit_engines_cannot_silently_fall_back(self):
+        self.engine = 'astroid'
+        with patch('cli.models._astroid', return_value=None), self.assertRaisesRegex(ValueError, 'Astroid'):
+            self.loads("import transformers")
+        self.engine = 'unknown'
+        with self.assertRaisesRegex(ValueError, 'Unknown model engine'):
+            self.loads("import transformers")

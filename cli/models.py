@@ -10,7 +10,7 @@ from urllib.request import urlopen
 
 from .evidence import supplied_license
 from .license_rules import compare_licenses
-from .model_inference import ModelInference
+from .model_inference import ModelInference, _astroid
 from .static_values import UNKNOWN, StaticCalls, static_value
 
 
@@ -111,13 +111,25 @@ def valid_reference(library, value, bases):
             and not value.endswith(('.tar.gz', '.ckpt', '.pt', '.nemo', '.safetensors')))
 
 
-def model_loads(tree, external, source, root):
+MODEL_ENGINES = ('astroid', 'basic')
+
+
+def validate_model_engine(model_engine):
+    # Unspecified preserves the optional Astroid fallback of existing callers.
+    if model_engine is not None and model_engine not in MODEL_ENGINES:
+        raise ValueError(f'Unknown model engine {model_engine!r}')
+    if model_engine == 'astroid' and _astroid() is None:
+        raise ValueError('The astroid engine requires Astroid')
+
+
+def model_loads(tree, external, source, root, *, model_engine=None):
+    validate_model_engine(model_engine)
     libraries = LIBRARIES.intersection(external)
     if not libraries:
         return
     loads = []
     bases = {root, source.parent}
-    inference = ModelInference(tree, source)
+    inference = None if model_engine == 'basic' else ModelInference(tree, source)
 
     def collect(node, loader, env):
         path = loader.split('.')
@@ -133,7 +145,7 @@ def model_loads(tree, external, source, root):
             if expr is None or expr is UNKNOWN:
                 return expr
             value = static_value(expr, env)
-            if value is not UNKNOWN:
+            if value is not UNKNOWN or inference is None:
                 return value
             choices, certain = inference.strings(expr)
             if certain:
